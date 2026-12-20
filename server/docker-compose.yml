@@ -1,0 +1,31 @@
+services:
+  gateway:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    image: gggateway-cloud:latest
+    container_name: gggateway
+    restart: unless-stopped
+    ports:
+      - "${PORT:-18080}:18080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "18080"
+      DATA_DIR: "/data"
+      # 管理面板令牌（/admin）。未设置时可直接用网关 API Key 登录。
+      # ADMIN_TOKEN: "change-me"
+      # 固定网关 API Key；未设置时首次启动自动生成并打印在启动日志中。
+      # GATEWAY_API_KEY: "gemini-..."
+      # 出口 IP 所在地区不受支持时，可配置出站代理。
+      # HTTPS_PROXY: "http://proxy:7890"
+    volumes:
+      - gateway-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18080/healthz').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  gateway-data:

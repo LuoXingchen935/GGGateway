@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GG Gateway 管理面板</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #0f1115; --panel: #171a21; --panel-2: #1e222b; --line: #2a2f3a; --text: #e6e8ee; --muted: #9aa3b2;
+  --accent: #5b8cff; --ok: #3fb37f; --warn: #e0a23a; --bad: #e0584f; --radius: 10px;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+header { display: flex; align-items: center; gap: 16px; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+header h1 { font-size: 16px; margin: 0; }
+nav { display: flex; gap: 4px; flex-wrap: wrap; }
+nav button { background: transparent; border: 1px solid transparent; color: var(--muted); padding: 6px 12px; border-radius: var(--radius); cursor: pointer; }
+nav button.active { background: var(--panel-2); color: var(--text); border-color: var(--line); }
+.spacer { flex: 1; }
+main { padding: 20px; max-width: 1280px; margin: 0 auto; }
+section { display: none; }
+section.active { display: block; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; margin-bottom: 16px; }
+.card h2 { font-size: 14px; margin: 0 0 12px; color: var(--muted); font-weight: 600; }
+.row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.stat { background: var(--panel-2); border-radius: var(--radius); padding: 12px; }
+.stat b { display: block; font-size: 20px; }
+.stat span { color: var(--muted); font-size: 12px; }
+button, select, input, textarea { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+button { cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { border-color: var(--bad); color: var(--bad); }
+button:disabled { opacity: .5; cursor: default; }
+textarea { width: 100%; min-height: 96px; resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+input[type=number] { width: 110px; }
+label { display: inline-flex; align-items: center; gap: 6px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.clickable { cursor: pointer; }
+tr.clickable:hover { background: var(--panel-2); }
+tr.restricted td { background: rgba(224, 88, 79, .08); }
+.chip { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); margin: 0 4px 4px 0; }
+.chip.ok { color: var(--ok); border-color: var(--ok); }
+.chip.warn { color: var(--warn); border-color: var(--warn); }
+.chip.bad { color: var(--bad); border-color: var(--bad); }
+.chip.off { color: var(--muted); }
+.muted { color: var(--muted); }
+.mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
+.banner { border: 1px solid var(--bad); background: rgba(224, 88, 79, .12); border-radius: var(--radius); padding: 12px 16px; margin-bottom: 16px; display: flex; gap: 12px; align-items: center; }
+.account { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; margin-bottom: 10px; background: var(--panel-2); }
+.account h3 { margin: 0 0 6px; font-size: 14px; }
+pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; max-height: 360px; font-size: 12px; }
+#toast { position: fixed; right: 20px; bottom: 20px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; display: none; max-width: 420px; }
+#toast.error { border-color: var(--bad); }
+#login { display: none; padding: 80px 20px; max-width: 420px; margin: 0 auto; }
+#login.active { display: block; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="login">
+  <div class="card">
+    <h2>管理令牌</h2>
+    <p class="muted">输入 ADMIN_TOKEN，或直接使用网关 API Key。</p>
+    <input id="tokenInput" type="password" style="width:100%" placeholder="令牌">
+    <div class="row" style="margin-top:12px"><button class="primary" id="loginButton">进入</button></div>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+<header>
+  <h1>GG Gateway</h1>
+  <nav id="tabs">
+    <button data-tab="overview" class="active">概览</button>
+    <button data-tab="logs">日志</button>
+    <button data-tab="invocations">调用</button>
+    <button data-tab="quota">额度</button>
+    <button data-tab="settings">设置</button>
+  </nav>
+  <span class="spacer"></span>
+  <span id="phase" class="chip off">-</span>
+  <button id="logout">退出</button>
+</header>
+<main>
+  <div id="regionBanner" class="banner hidden"><span id="regionText"></span><span class="spacer"></span><button id="resumeRegion" class="primary">恢复调用</button></div>
+
+  <section id="overview" class="active">
+    <div class="card">
+      <h2>接口</h2>
+      <div class="row"><span class="muted">OpenAI 兼容</span><code class="mono" id="openaiBase"></code></div>
+      <div class="row" style="margin-top:6px"><span class="muted">Gemini 原生</span><code class="mono" id="geminiBase"></code></div>
+      <div class="row" style="margin-top:6px"><span class="muted">API Key</span><code class="mono" id="apiKey"></code>
+        <button id="toggleKey">显示</button><button id="copyKey">复制</button><button id="regenKey" class="danger">重新生成</button></div>
+      <p class="muted" style="margin:8px 0 0">模型名称使用 <code>pg-</code> 前缀，例如 <code>pg-gemini-3.8-flash</code>；思考等级可加后缀 <code>-minimal / -low / -medium / -high / -xhigh</code>。</p>
+    </div>
+    <div class="card">
+      <h2>调用统计（最近 200 条）</h2>
+      <div class="grid" id="stats"></div>
+    </div>
+    <div class="card">
+      <h2>账号 <button id="refreshOverview" style="float:right">刷新</button></h2>
+      <div id="accounts"></div>
+      <details style="margin-top:12px">
+        <summary class="muted" style="cursor:pointer">添加账号（导入 Cookie）</summary>
+        <div style="margin-top:10px">
+          <input id="newLabel" placeholder="账号名称（可选）" style="width:260px">
+          <textarea id="newCookies" placeholder="粘贴 Cookie：支持 Cookie-Editor 导出的 JSON 数组、Netscape 文本，或 name=value; ... 请求头字符串。至少需要 SAPISID / __Secure-1PAPISID / __Secure-3PAPISID 之一，以及 SID、HSID、SSID。"></textarea>
+          <button class="primary" id="addAccount">添加账号</button>
+        </div>
+      </details>
+    </div>
+    <div class="card">
+      <h2>可用模型</h2>
+      <div id="models"></div>
+    </div>
+  </section>
+
+  <section id="logs">
+    <div class="card">
+      <h2>运行日志
+        <span style="float:right"><select id="logLaunch"></select> <button id="refreshLogs">刷新</button> <button id="clearLogs" class="danger">清空</button></span>
+      </h2>
+      <table><thead><tr><th>时间</th><th>级别</th><th>分类</th><th>内容</th></tr></thead><tbody id="logRows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="invocations">
+    <div class="card">
+      <h2>调用记录 <span style="float:right"><button id="refreshInvocations">刷新</button> <button id="clearInvocations" class="danger">清除已完成</button></span></h2>
+      <table><thead><tr><th>时间</th><th>模型</th><th>账号</th><th>状态</th><th class="num">HTTP</th><th class="num">输入</th><th class="num">输出</th><th class="num">耗时</th><th class="num">首字</th></tr></thead><tbody id="invocationRows"></tbody></table>
+    </div>
+    <div class="card hidden" id="invocationDetail"><h2>调用详情 <button id="closeDetail" style="float:right">关闭</button></h2><div id="invocationDetailBody"></div></div>
+  </section>
+
+  <section id="quota">
+    <div class="card">
+      <h2>额度统计
+        <span style="float:right">
+          <select id="quotaPeriod"><option value="current">当前周期</option><option value="previous">上一周期</option></select>
+          <select id="quotaAccount"><option value="">全部账号</option></select>
+          <button id="refreshQuota">刷新</button>
+        </span>
+      </h2>
+      <p class="muted" id="quotaRange"></p>
+      <table><thead><tr><th>模型</th><th class="num">请求</th><th class="num">Token</th><th class="num">剩余请求</th><th>限制</th><th>账号明细</th></tr></thead><tbody id="quotaRows"></tbody></table>
+      <p class="muted" id="quotaUnused"></p>
+    </div>
+    <div class="card">
+      <h2>额度上限</h2>
+      <div class="row">
+        <select id="capTier"><option value="FREE">Free</option><option value="PRO">Pro</option><option value="ULTRA">Ultra</option></select>
+        <input id="capModel" placeholder="上游模型名，如 gemini-4-hydrogen">
+        <label>请求 <input id="capRequests" type="number" value="-1"></label>
+        <label>Token <input id="capTokens" type="number" value="-1"></label>
+        <button id="saveCap" class="primary">保存</button>
+        <button id="restoreCaps" class="danger">全部恢复默认</button>
+      </div>
+      <p class="muted">-1 表示不限，0 表示不可用。修改后刷新上方统计。</p>
+    </div>
+  </section>
+
+  <section id="settings">
+    <div class="card">
+      <h2>网关配置</h2>
+      <div class="grid" id="settingsForm"></div>
+      <div class="row" style="margin-top:14px"><button id="saveSettings" class="primary">保存</button></div>
+    </div>
+    <div class="card">
+      <h2>存储</h2>
+      <div id="storage" class="muted"></div>
+    </div>
+  </section>
+</main>
+</div>
+<div id="toast"></div>
+
+<script>
+'use strict';
+const TOKEN_KEY = 'gggateway.adminToken';
+let token = localStorage.getItem(TOKEN_KEY) || '';
+let overview = null;
+let keyVisible = false;
+
+const $ = (id) => document.getElementById(id);
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '-');
+const fmtNum = (value) => (value === null || value === undefined ? '-' : Number(value).toLocaleString('en-US'));
+const fmtCap = (value) => (value === -1 ? '不限' : value === 0 ? '不可用' : fmtNum(value));
+const fmtBytes = (bytes) => (bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : bytes + ' B');
+const fmtDuration = (ms) => (ms === null || ms === undefined ? '-' : ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : ms + ' ms');
+
+function toast(message, isError) {
+  const el = $('toast');
+  el.textContent = message;
+  el.className = isError ? 'error' : '';
+  el.style.display = 'block';
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+
+async function api(path, options = {}) {
+  const response = await fetch('/admin/api' + path, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token, ...(options.headers || {}) },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    if (response.status === 401) logout();
+    throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
+  }
+  return data;
+}
+
+const run = (task) => task().catch((error) => toast(error.message, true));
+
+function logout() {
+  token = '';
+  localStorage.removeItem(TOKEN_KEY);
+  $('app').classList.add('hidden');
+  $('login').classList.add('active');
+}
+
+async function enter() {
+  $('login').classList.remove('active');
+  $('app').classList.remove('hidden');
+  await loadOverview();
+}
+
+const PHASE_LABEL = { STARTING: '启动中', RUNNING: '运行中', STOPPED: '已停止' };
+
+async function loadOverview() {
+  overview = await api('/overview');
+  const phase = $('phase');
+  phase.textContent = PHASE_LABEL[overview.phase] || overview.phase;
+  phase.className = 'chip ' + (overview.phase === 'RUNNING' ? 'ok' : 'warn');
+  $('regionBanner').classList.toggle('hidden', !overview.regionPause);
+  $('regionText').textContent = overview.regionPause || '';
+  const origin = location.origin;
+  $('openaiBase').textContent = origin + '/v1';
+  $('geminiBase').textContent = origin + '/v1beta';
+  $('apiKey').textContent = keyVisible ? overview.config.apiKey : '•'.repeat(Math.min(overview.config.apiKey.length, 24));
+  $('toggleKey').textContent = keyVisible ? '隐藏' : '显示';
+  const counts = overview.counts;
+  $('stats').innerHTML = [
+    ['总调用', counts.total], ['成功', counts.success], ['失败', counts.errors], ['进行中', counts.active],
+    ['平均速度', counts.averageSpeed ? counts.averageSpeed.toFixed(1) + ' tok/s' : '-'],
+  ].map(([label, value]) => `<div class="stat"><b>${esc(value)}</b><span>${label}</span></div>`).join('');
+  renderAccounts();
+  $('models').innerHTML = overview.models.length
+    ? overview.models.map((model) => `<span class="chip" title="${esc(model.name)}">${esc(model.id)}</span>`).join('')
+    : '<span class="muted">暂无模型，请先添加并刷新账号。</span>';
+  $('storage').textContent = `调用记录 ${overview.storage.invocations.count} 条 / ${fmtBytes(overview.storage.invocations.bytes)} · 日志 ${overview.storage.logs.count} 条 / ${fmtBytes(overview.storage.logs.bytes)} · 报文 ${overview.storage.captures.count} 份`;
+  const filter = $('quotaAccount').value;
+  $('quotaAccount').innerHTML = '<option value="">全部账号</option>' + overview.accounts.map((account) => `<option value="${esc(account.id)}">${esc(account.label)}</option>`).join('');
+  $('quotaAccount').value = filter;
+}
+
+function accountChips(account) {
+  const chips = [];
+  if (!account.enabled) chips.push(['off', '已停用']);
+  if (!account.signedIn) chips.push(['bad', '未登录']);
+  if (account.loginRequired) chips.push(['bad', '需重新登录']);
+  if (account.verification) chips.push(['bad', '需验证：' + account.verification]);
+  const now = Date.now();
+  for (const cooldown of account.cooldowns || []) {
+    if (cooldown.until > now) chips.push(['warn', `${cooldown.model || '全部模型'} 冷却至 ${fmtTime(cooldown.until)}（${cooldown.reason}）`]);
+  }
+  if (!chips.length) chips.push(['ok', '可用']);
+  return chips.map(([kind, text]) => `<span class="chip ${kind}">${esc(text)}</span>`).join('');
+}
+
+function renderAccounts() {
+  const box = $('accounts');
+  if (!overview.accounts.length) {
+    box.innerHTML = '<p class="muted">还没有账号。展开下方「添加账号」导入浏览器里的 Google 登录 Cookie。</p>';
+    return;
+  }
+  box.innerHTML = overview.accounts.map((account) => `
+    <div class="account" data-id="${esc(account.id)}">
+      <h3>${esc(account.label)} <span class="muted" style="font-weight:normal">${esc(account.tierLabel)} · ${esc(account.email || '邮箱未知')} · ${account.cookieCount} 条 Cookie · ${account.modelCount === null ? '模型未加载' : account.modelCount + ' 个模型'}</span></h3>
+      <div>${accountChips(account)}</div>
+      <div class="muted">成功 ${account.successes} · 失败 ${account.failures}</div>
+      <div class="row" style="margin-top:8px">
+        <button data-action="refresh">刷新模型</button>
+        <button data-action="probe">探测等级</button>
+        <button data-action="cooldown">清除冷却</button>
+        <button data-action="toggle">${account.enabled ? '停用' : '启用'}</button>
+        <button data-action="reimport">重新导入 Cookie</button>
+        <button data-action="delete" class="danger">删除</button>
+      </div>
+    </div>`).join('');
+}
+
+async function accountAction(id, action) {
+  if (action === 'refresh') {
+    const result = await api(`/accounts/${id}/refresh`, { method: 'POST', body: '{}' });
+    toast(result.refreshed ? '模型目录已刷新' : '刷新失败，详见日志', !result.refreshed);
+  } else if (action === 'probe') {
+    const result = await api(`/accounts/${id}/probe-tier`, { method: 'POST', body: '{}' });
+    toast('等级：' + result.account.tierLabel);
+  } else if (action === 'cooldown') {
+    await api(`/accounts/${id}/cooldown/clear`, { method: 'POST', body: '{}' });
+  } else if (action === 'toggle') {
+    const account = overview.accounts.find((candidate) => candidate.id === id);
+    await api(`/accounts/${id}`, { method: 'PUT', body: JSON.stringify({ enabled: !account.enabled }) });
+  } else if (action === 'reimport') {
+    const cookies = prompt('粘贴新的 Cookie（JSON 数组 / Netscape / 请求头字符串）');
+    if (!cookies) return;
+    await api(`/accounts/${id}/cookies`, { method: 'POST', body: JSON.stringify({ cookies }) });
+  } else if (action === 'delete') {
+    if (!confirm('确定删除该账号？')) return;
+    await api(`/accounts/${id}`, { method: 'DELETE' });
+  }
+  await loadOverview();
+}
+
+async function loadLogs() {
+  const launch = $('logLaunch').value;
+  const data = await api('/logs?limit=600' + (launch ? '&launch=' + encodeURIComponent(launch) : ''));
+  const select = $('logLaunch');
+  select.innerHTML = `<option value="">本次启动</option>` + data.launches.map((item) => `<option value="${item.id}">${fmtTime(item.started)}</option>`).join('');
+  select.value = launch;
+  $('logRows').innerHTML = data.logs.map((log) => `<tr><td class="mono">${esc(log.timestamp)}</td><td><span class="chip ${log.level === 'ERROR' ? 'bad' : log.level === 'WARN' ? 'warn' : 'off'}">${esc(log.level)}</span></td><td>${esc(log.category)}</td><td class="mono">${esc(log.message)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">暂无日志</td></tr>';
+}
+
+const STATUS_LABEL = { ACTIVE: '进行中', SUCCESS: '成功', ERROR: '失败', CANCELLED: '已取消' };
+
+async function loadInvocations() {
+  const data = await api('/invocations?limit=100');
+  $('invocationRows').innerHTML = data.records.map((record) => `
+    <tr class="clickable" data-id="${esc(record.id)}">
+      <td>${fmtTime(record.startedAt)}</td><td>${esc(record.model)}</td><td>${esc(record.accountLabel || '-')}</td>
+      <td><span class="chip ${record.status === 'SUCCESS' ? 'ok' : record.status === 'ACTIVE' ? 'warn' : 'bad'}">${STATUS_LABEL[record.status] || record.status}</span></td>
+      <td class="num">${record.httpStatus ?? '-'}</td><td class="num">${fmtNum(record.inputTokens)}</td><td class="num">${fmtNum(record.outputTokens)}</td>
+      <td class="num">${fmtDuration(record.durationMs)}</td><td class="num">${fmtDuration(record.ttftMs)}</td>
+    </tr>`).join('') || '<tr><td colspan="9" class="muted">暂无调用记录</td></tr>';
+}
+
+async function showInvocation(id) {
+  const record = await api('/invocations/' + id);
+  const fields = [
+    ['ID', record.id], ['路径', record.method + ' ' + record.path], ['协议', record.protocol], ['请求模型', record.model], ['上游模型', record.upstreamModel],
+    ['思考', record.thinking || '-'], ['账号', record.accountLabel || '-'], ['等级', record.tier], ['状态', STATUS_LABEL[record.status] || record.status],
+    ['HTTP', record.httpStatus], ['错误', record.error || '-'], ['重试 / 换号 / 续写', `${record.retryCount} / ${record.switchCount} / ${record.continued}`],
+    ['输入 / 缓存 / 工具输入', `${fmtNum(record.inputTokens)} / ${fmtNum(record.cacheTokens)} / ${fmtNum(record.toolInputTokens)}`],
+    ['输出 / 思考 / 总计', `${fmtNum(record.outputTokens)} / ${fmtNum(record.thinkingTokens)} / ${fmtNum(record.totalTokens)}`],
+    ['工具', (record.tools || []).join(', ') || '-'], ['工具调用数', record.toolCallCount], ['搜索来源', record.groundingSources], ['被拦截', record.blocked ? '是' : '否'],
+    ['签名耗时', fmtDuration(record.signingMs)], ['首字', fmtDuration(record.ttftMs)], ['总耗时', fmtDuration(record.durationMs)],
+  ];
+  const events = (record.events || []).map((event) => `<tr><td class="num">+${event.offsetMs} ms</td><td>${esc(event.title)}</td><td class="mono">${esc(event.detail)}</td></tr>`).join('');
+  $('invocationDetailBody').innerHTML = `<table><tbody>${fields.map(([label, value]) => `<tr><th>${esc(label)}</th><td class="mono">${esc(value)}</td></tr>`).join('')}</tbody></table>
+    <h2 style="margin-top:14px">事件</h2>
+    <table><thead><tr><th class="num">偏移</th><th>事件</th><th>详情</th></tr></thead><tbody>${events}</tbody></table>`;
+  $('invocationDetail').classList.remove('hidden');
+}
+
+const RESTRICTION_LABEL = { NONE: '正常', REQUESTS: '请求额度已用尽', TOKENS: 'Token 额度已用尽', BOTH: '请求与 Token 均已用尽' };
+
+async function loadQuota() {
+  const params = new URLSearchParams({ period: $('quotaPeriod').value });
+  if ($('quotaAccount').value) params.set('accountId', $('quotaAccount').value);
+  const data = await api('/quota?' + params.toString());
+  $('quotaRange').textContent = `${data.rangeText} · 下次重置 ${data.refreshText} · 上限来源：${data.sourceLabel}`;
+  const rows = data.used.map((row) => `
+    <tr class="${row.restriction !== 'NONE' ? 'restricted' : ''}">
+      <td>${esc(row.displayModel)}</td>
+      <td class="num">${fmtNum(row.calls)} / ${fmtCap(row.capRequests)}</td>
+      <td class="num">${fmtNum(row.tokens)} / ${fmtCap(row.capTokens)}</td>
+      <td class="num">${row.remainingRequests === null ? '-' : fmtNum(row.remainingRequests)}</td>
+      <td>${RESTRICTION_LABEL[row.restriction] || row.restriction}${row.retryableAfterLimit ? '（稍后可重试）' : ''}</td>
+      <td>${(row.perAccount || []).map((account) => `${esc(account.accountLabel)}：${fmtNum(account.calls)} / ${fmtCap(account.capRequests)} 请求，${fmtNum(account.tokens)} / ${fmtCap(account.capTokens)} Token</td>`).join('<br>')}</td>
+    </tr>`).join('');
+  $('quotaRows').innerHTML = rows || '<tr><td colspan="6" class="muted">当前周期没有用量</td></tr>';
+  $('quotaUnused').textContent = data.unused.length ? `未使用：${data.unused.map((row) => row.displayModel).join('、')}` : '';
+}
+
+const SETTINGS = [
+  ['compatibleRoutes', '兼容路由', 'boolean'], ['sseKeepalive', 'SSE 保活', 'boolean'], ['autoRetry', '限流自动重试', 'boolean'],
+  ['retainInvocations', '保留调用记录', 'boolean'], ['retainLogs', '保留日志', 'boolean'], ['saveCaptures', '保存原始报文', 'boolean'],
+  ['routing', '调度策略', ['STICKY', 'ROUND_ROBIN']], ['retryCount', '重试次数', 'number'], ['retryIntervalMs', '重试间隔 (ms)', 'number'],
+  ['invocationDays', '调用记录保留天数', 'number'], ['invocationLimitMB', '调用记录上限 (MB)', 'number'], ['logDays', '日志保留天数', 'number'],
+  ['logLimitMB', '日志上限 (MB)', 'number'], ['captureHours', '报文保留小时', 'number'], ['captureLimitMB', '报文上限 (MB)', 'number'],
+];
+
+function renderSettings() {
+  const config = overview.config;
+  $('settingsForm').innerHTML = SETTINGS.map(([key, label, type]) => {
+    if (type === 'boolean') return `<label><input type="checkbox" data-key="${key}" ${config[key] ? 'checked' : ''}> ${label}</label>`;
+    if (type === 'number') return `<label>${label} <input type="number" data-key="${key}" value="${config[key]}"></label>`;
+    return `<label>${label} <select data-key="${key}">${type.map((option) => `<option value="${option}" ${config[key] === option ? 'selected' : ''}>${option === 'STICKY' ? '粘性' : '轮询'}</option>`).join('')}</select></label>`;
+  }).join('');
+}
+
+async function saveSettings() {
+  const body = {};
+  for (const element of document.querySelectorAll('#settingsForm [data-key]')) {
+    const key = element.dataset.key;
+    if (element.type === 'checkbox') body[key] = element.checked;
+    else if (element.type === 'number') body[key] = Number(element.value);
+    else body[key] = element.value;
+  }
+  await api('/config', { method: 'POST', body: JSON.stringify(body) });
+  toast('配置已保存');
+  await loadOverview();
+  renderSettings();
+}
+
+function switchTab(name) {
+  for (const button of document.querySelectorAll('#tabs button')) button.classList.toggle('active', button.dataset.tab === name);
+  for (const section of document.querySelectorAll('main section')) section.classList.toggle('active', section.id === name);
+  if (name === 'overview') run(loadOverview);
+  if (name === 'logs') run(loadLogs);
+  if (name === 'invocations') run(loadInvocations);
+  if (name === 'quota') run(loadQuota);
+  if (name === 'settings') { run(loadOverview).then(renderSettings); }
+}
+
+$('tabs').addEventListener('click', (event) => {
+  const button = event.target.closest('button[data-tab]');
+  if (button) switchTab(button.dataset.tab);
+});
+$('loginButton').addEventListener('click', () => run(async () => {
+  token = $('tokenInput').value.trim();
+  localStorage.setItem(TOKEN_KEY, token);
+  await enter();
+}));
+$('tokenInput').addEventListener('keydown', (event) => { if (event.key === 'Enter') $('loginButton').click(); });
+$('logout').addEventListener('click', logout);
+$('refreshOverview').addEventListener('click', () => run(loadOverview));
+$('toggleKey').addEventListener('click', () => { keyVisible = !keyVisible; run(loadOverview); });
+$('copyKey').addEventListener('click', () => run(async () => { await navigator.clipboard.writeText(overview.config.apiKey); toast('已复制'); }));
+$('regenKey').addEventListener('click', () => run(async () => {
+  if (!confirm('重新生成后旧 Key 立即失效，确定？')) return;
+  await api('/api-key/regenerate', { method: 'POST', body: '{}' });
+  await loadOverview();
+}));
+$('resumeRegion').addEventListener('click', () => run(async () => { await api('/region/resume', { method: 'POST', body: '{}' }); await loadOverview(); }));
+$('addAccount').addEventListener('click', () => run(async () => {
+  const label = $('newLabel').value.trim();
+  const cookies = $('newCookies').value;
+  if (!cookies.trim()) { toast('请先粘贴 Cookie', true); return; }
+  $('addAccount').disabled = true;
+  try {
+    await api('/accounts', { method: 'POST', body: JSON.stringify({ label, cookies }) });
+    $('newLabel').value = '';
+    $('newCookies').value = '';
+    toast('账号已添加');
+    await loadOverview();
+  } finally {
+    $('addAccount').disabled = false;
+  }
+}));
+$('accounts').addEventListener('click', (event) => {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const id = button.closest('.account').dataset.id;
+  run(() => accountAction(id, button.dataset.action));
+});
+$('refreshLogs').addEventListener('click', () => run(loadLogs));
+$('logLaunch').addEventListener('change', () => run(loadLogs));
+$('clearLogs').addEventListener('click', () => run(async () => {
+  if (!confirm('清空日志？')) return;
+  await api('/logs?all=true', { method: 'DELETE' });
+  await loadLogs();
+}));
+$('refreshInvocations').addEventListener('click', () => run(loadInvocations));
+$('clearInvocations').addEventListener('click', () => run(async () => {
+  if (!confirm('清除所有已完成的调用记录？')) return;
+  await api('/invocations', { method: 'DELETE' });
+  await loadInvocations();
+}));
+$('invocationRows').addEventListener('click', (event) => {
+  const row = event.target.closest('tr[data-id]');
+  if (row) run(() => showInvocation(row.dataset.id));
+});
+$('closeDetail').addEventListener('click', () => $('invocationDetail').classList.add('hidden'));
+$('refreshQuota').addEventListener('click', () => run(loadQuota));
+$('quotaPeriod').addEventListener('change', () => run(loadQuota));
+$('quotaAccount').addEventListener('change', () => run(loadQuota));
+$('saveCap').addEventListener('click', () => run(async () => {
+  await api('/quota/cap', { method: 'POST', body: JSON.stringify({ tier: $('capTier').value, model: $('capModel').value.trim(), maxRequests: Number($('capRequests').value), maxTokens: Number($('capTokens').value) }) });
+  toast('已保存');
+  await loadQuota();
+}));
+$('restoreCaps').addEventListener('click', () => run(async () => {
+  if (!confirm('将所有额度上限恢复为默认值？')) return;
+  await api('/quota/restore', { method: 'POST', body: JSON.stringify({ all: true }) });
+  await loadQuota();
+}));
+$('saveSettings').addEventListener('click', () => run(saveSettings));
+
+if (token) run(enter); else logout();
+setInterval(() => { if (token && !document.hidden && $('overview').classList.contains('active')) run(loadOverview); }, 15000);
+</script>
+</body>
+</html>

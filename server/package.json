@@ -1,0 +1,26 @@
+{
+  "name": "gg-gateway-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "GG Gateway 云端版：Google AI Studio 登录态转 OpenAI / Gemini 接口的容器化网关",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-public.mjs",
+    "start": "node dist/src/index.js",
+    "dev": "tsc -p tsconfig.json --watch",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "jsdom": "^25.0.1",
+    "undici": "^7.30.5"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^21.1.7",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}
