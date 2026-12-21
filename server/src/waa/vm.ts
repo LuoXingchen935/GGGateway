@@ -1,19 +1,19 @@
-import { webcrypto } from 'node:crypto';
-
-import { JSDOM, VirtualConsole, type DOMWindow } from 'jsdom';
-
 import { GatewayFailure } from '../core/errors.js';
 import { chatUrl } from '../core/playground.js';
+import { openWaaPage, type WaaPageFactory, type WaaPageHost } from './browser.js';
 import { WaaShellBridge, type WaaBootstrapFlags } from './protocol.js';
 
 /** 外层求值超时：解释器内部已有 15 秒回调超时，这里只兜底。 */
 const EVALUATION_TIMEOUT_MS = 20_000;
 
+/** 关闭前等待解释器释放资源的上限，超时直接关页面。 */
+const SHUTDOWN_TIMEOUT_MS = 2_000;
+
 /** 诊断条目上限与单条文本上限，避免解释器异常刷爆内存或日志。 */
 const MAX_DIAGNOSTICS = 24;
 const DIAGNOSTIC_TEXT_LIMIT = 300;
 
-/** 解释器可能依赖、jsdom 未必提供的浏览器能力，仅用于诊断缺失项。 */
+/** 解释器可能依赖的浏览器能力，仅用于诊断缺失项。 */
 const PROBED_CAPABILITIES = [
   'isSecureContext',
   'crypto.subtle',
@@ -37,28 +37,12 @@ const PROBED_CAPABILITIES = [
 ] as const;
 
 type WaaVmStage = 'shell' | 'init' | 'snapshot';
-type DiagnosticSource = 'jsdom' | 'window' | 'rejection' | 'missing' | 'env';
+type DiagnosticSource = 'host' | 'page' | 'console' | 'missing' | 'env';
 
 interface WaaVmDiagnostic {
   stage: WaaVmStage;
   source: DiagnosticSource;
   text: string;
-}
-
-/**
- * jsdom 窗口不会派发 unhandledrejection，解释器内部未处理的异步异常只会冒到进程级。
- * 这里按时间缓存最近若干条，由各 VM 在失败时按自身求值起点认领。
- */
-const recentRejections: Array<{ at: number; text: string }> = [];
-let rejectionHookInstalled = false;
-
-function installRejectionHook(): void {
-  if (rejectionHookInstalled) return;
-  rejectionHookInstalled = true;
-  process.on('unhandledRejection', (reason: unknown) => {
-    recentRejections.push({ at: Date.now(), text: describeValue(reason) });
-    if (recentRejections.length > MAX_DIAGNOSTICS) recentRejections.shift();
-  });
 }
 
 /** 只保留异常名与消息摘要，不含解释器源码；跨 realm 异常不能依赖 instanceof。 */
@@ -95,6 +79,19 @@ const SCRIPT_ERROR_NAMES = new Set<string>([
   'NotSupportedError',
 ]);
 
+/** 解释器固定文案到错误码的映射；用包含匹配，兼容桥接层给消息加的前缀。 */
+const SCRIPT_FAILURE_MARKERS: ReadonlyArray<readonly [string, string]> = [
+  ['WAA VM 初始化超时', 'initTimeout'],
+  ['WAA snapshot 计算超时', 'signTimeout'],
+  ['缺少 WAA 全局入口名', 'entry'],
+  ['WAA 解释器源码为空', 'source'],
+  ['WAA 解释器未返回 snapshot 函数', 'snapshot'],
+  ['WAA VM 尚未就绪', 'notReady'],
+  ['签名函数已失效', 'expired'],
+  ['签名结果格式无效', 'invalid'],
+  ['WAA 解释器未暴露初始化函数', 'initializer'],
+];
+
 interface ScriptFailureInfo {
   code: string;
   name: string;
@@ -112,35 +109,13 @@ function readScriptFailure(error: unknown): ScriptFailureInfo {
   const info: ScriptFailureInfo = { code: 'exception', name: '', line: 0, column: 0 };
   try {
     const message = readProperty(error, 'message');
-    switch (message) {
-      case 'WAA VM 初始化超时':
-        info.code = 'initTimeout';
-        break;
-      case 'WAA snapshot 计算超时':
-        info.code = 'signTimeout';
-        break;
-      case '缺少 WAA 全局入口名':
-        info.code = 'entry';
-        break;
-      case 'WAA 解释器源码为空':
-        info.code = 'source';
-        break;
-      case 'WAA 解释器未返回 snapshot 函数':
-        info.code = 'snapshot';
-        break;
-      case 'WAA VM 尚未就绪':
-        info.code = 'notReady';
-        break;
-      case '签名函数已失效':
-        info.code = 'expired';
-        break;
-      case '签名结果格式无效':
-        info.code = 'invalid';
-        break;
-      default:
-        if (typeof message === 'string' && message.startsWith('WAA 解释器未暴露初始化函数:')) {
-          info.code = 'initializer';
+    if (typeof message === 'string') {
+      for (const [marker, code] of SCRIPT_FAILURE_MARKERS) {
+        if (message.includes(marker)) {
+          info.code = code;
+          break;
         }
+      }
     }
     const name = readProperty(error, 'name');
     if (typeof name === 'string' && SCRIPT_ERROR_NAMES.has(name)) info.name = name;
@@ -187,45 +162,60 @@ function describeScriptFailure(code: string, name: string, line: number, column:
   }
 }
 
-/** 补齐 jsdom 窗口缺失的浏览器全局；不注入 fetch / XMLHttpRequest，解释器不得联网。 */
-function injectBrowserGlobals(window: DOMWindow): void {
-  const globals = window as unknown as Record<string, unknown>;
-  if (typeof globals.TextEncoder === 'undefined') globals.TextEncoder = TextEncoder;
-  if (typeof globals.TextDecoder === 'undefined') globals.TextDecoder = TextDecoder;
-  if (typeof globals.crypto === 'undefined') globals.crypto = webcrypto;
-  if (typeof globals.structuredClone === 'undefined') globals.structuredClone = structuredClone;
+/** 能力探测表达式：返回缺失能力与解释器会看到的 UA。 */
+function probeExpression(): string {
+  return `(function () {
+  const names = ${JSON.stringify(PROBED_CAPABILITIES)};
+  const missing = [];
+  for (const name of names) {
+    let available = true;
+    try {
+      let current = window;
+      for (const part of name.split(".")) {
+        if (current === null || current === undefined) {
+          available = false;
+          break;
+        }
+        current = current[part];
+      }
+      if (typeof current === "undefined") available = false;
+    } catch (_) {
+      available = false;
+    }
+    if (!available) missing.push(name);
+  }
+  try {
+    if (!document.createElement("canvas").getContext("2d")) missing.push('canvas.getContext("2d")');
+  } catch (_) {
+    missing.push('canvas.getContext("2d")');
+  }
+  return { missing: missing, userAgent: navigator.userAgent };
+})()`;
 }
 
-/** 用 jsdom 承载 WAA 解释器，对应 Android 的空壳 WebView + evaluateJavascript。 */
-export class WaaVm {
-  private readonly dom: JSDOM;
-  private readonly diagnostics: WaaVmDiagnostic[] = [];
-  private isClosed = false;
-  private scriptDigest: string | null = null;
-  private stage: WaaVmStage = 'shell';
-  private lastEvaluationAt = 0;
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms).unref();
+  });
+}
 
-  constructor(options?: { url?: string }) {
-    const virtualConsole = new VirtualConsole();
-    virtualConsole.on('jsdomError', (error: unknown) => this.record('jsdom', describeValue(error)));
-    this.dom = new JSDOM(WaaShellBridge.SHELL_HTML, {
-      url: options?.url ?? chatUrl(0),
-      runScripts: 'dangerously',
-      pretendToBeVisual: true,
-      virtualConsole,
-    });
-    installRejectionHook();
-    const listeners = this.dom.window as unknown as {
-      addEventListener(type: string, handler: (event: unknown) => void): void;
-    };
-    listeners.addEventListener('error', (event: unknown) => {
-      this.record('window', describeValue(readProperty(event, 'error') ?? readProperty(event, 'message')));
-    });
-    listeners.addEventListener('unhandledrejection', (event: unknown) => {
-      this.record('window', describeValue(readProperty(event, 'reason')));
-    });
-    injectBrowserGlobals(this.dom.window);
-    this.probeCapabilities();
+/**
+ * 承载 WAA 解释器的空壳 VM，对应 Android 的空壳 WebView + evaluateJavascript。
+ * 宿主默认是无头 Chromium 页面，测试可注入替身。
+ */
+export class WaaVm {
+  private readonly url: string;
+  private readonly userAgent: string | undefined;
+  private readonly openPage: WaaPageFactory;
+  private readonly diagnostics: WaaVmDiagnostic[] = [];
+  private host: WaaPageHost | null = null;
+  private isClosed = false;
+  private stage: WaaVmStage = 'shell';
+
+  constructor(options?: { url?: string; userAgent?: string; openPage?: WaaPageFactory }) {
+    this.url = options?.url ?? chatUrl(0);
+    this.userAgent = options?.userAgent;
+    this.openPage = options?.openPage ?? openWaaPage;
   }
 
   get closed(): boolean {
@@ -234,11 +224,7 @@ export class WaaVm {
 
   /** 供调用方写入运行日志的诊断文本：异常摘要、缺失能力与运行环境，不含解释器源码。 */
   diagnosticsText(): string {
-    const lines = this.diagnostics.map((entry) => `[${entry.stage}/${entry.source}] ${entry.text}`);
-    for (const rejection of recentRejections) {
-      if (rejection.at >= this.lastEvaluationAt) lines.push(`[${this.stage}/rejection] ${rejection.text}`);
-    }
-    return lines.join(' | ');
+    return this.diagnostics.map((entry) => `[${entry.stage}/${entry.source}] ${entry.text}`).join(' | ');
   }
 
   async init(params: {
@@ -249,6 +235,7 @@ export class WaaVm {
     flags: WaaBootstrapFlags;
   }): Promise<void> {
     this.stage = 'init';
+    const host = await this.ensureHost();
     const expression = WaaShellBridge.initVmExpression(
       params.scriptDigest,
       params.interpreterSource,
@@ -256,14 +243,16 @@ export class WaaVm {
       params.bytecode,
       params.flags,
     );
-    await this.evaluate(expression, 'WAA VM 初始化超时（20 秒）');
-    const digest = readProperty(this.dom.window, '__waaScriptDigest');
-    this.scriptDigest = typeof digest === 'string' ? digest : null;
+    await this.evaluate(host, expression, 'WAA VM 初始化超时（20 秒）');
   }
 
   async snapshot(digest: string, promptSample: string): Promise<string> {
     this.stage = 'snapshot';
-    const result = await this.evaluate(WaaShellBridge.snapshotExpression(digest, promptSample), 'WAA snapshot 计算超时（20 秒）');
+    const host = this.host;
+    if (this.isClosed || host === null) {
+      throw new GatewayFailure(502, describeScriptFailure('notReady', '', 0, 0));
+    }
+    const result = await this.evaluate(host, WaaShellBridge.snapshotExpression(digest, promptSample), 'WAA snapshot 计算超时（20 秒）');
     const proof = readProperty(result, 'proof');
     if (typeof proof !== 'string') {
       throw new GatewayFailure(502, describeScriptFailure('invalid', '', 0, 0));
@@ -274,16 +263,13 @@ export class WaaVm {
   shutdown(): void {
     if (this.isClosed) return;
     this.isClosed = true;
-    try {
-      this.dom.window.eval(WaaShellBridge.SHUTDOWN_EXPRESSION);
-    } catch {
-      // 解释器可能已失效。
-    }
-    try {
-      this.dom.window.close();
-    } catch {
-      // 窗口可能已关闭。
-    }
+    const host = this.host;
+    this.host = null;
+    if (host === null) return;
+    const releasing = Promise.resolve()
+      .then(() => host.evaluate(WaaShellBridge.SHUTDOWN_EXPRESSION))
+      .catch(() => undefined);
+    void Promise.race([releasing, delay(SHUTDOWN_TIMEOUT_MS)]).finally(() => host.close());
   }
 
   private record(source: DiagnosticSource, text: string): void {
@@ -291,44 +277,52 @@ export class WaaVm {
     if (this.diagnostics.length > MAX_DIAGNOSTICS) this.diagnostics.shift();
   }
 
-  /** 记录解释器可能用到但当前窗口缺失的能力，以及会被指纹脚本看到的 UA。 */
-  private probeCapabilities(): void {
-    const missing: string[] = [];
-    for (const capability of PROBED_CAPABILITIES) {
-      let available = false;
-      try {
-        available = this.dom.window.eval(`typeof ${capability} !== "undefined"`) === true;
-      } catch {
-        available = false;
-      }
-      if (!available) missing.push(capability);
-    }
-    let canvas2d = false;
-    try {
-      canvas2d =
-        this.dom.window.eval('(function () { try { return !!document.createElement("canvas").getContext("2d"); } catch (_) { return false; } })()') ===
-        true;
-    } catch {
-      canvas2d = false;
-    }
-    if (!canvas2d) missing.push('canvas.getContext("2d")');
-    if (missing.length > 0) this.record('missing', `缺失能力：${missing.join('、')}`);
-    try {
-      const userAgent = this.dom.window.eval('navigator.userAgent');
-      if (typeof userAgent === 'string') this.record('env', `navigator.userAgent=${userAgent}`);
-    } catch {
-      // 读取 UA 失败不影响主流程。
-    }
-  }
-
-  private async evaluate(expression: string, timeoutMessage: string): Promise<unknown> {
+  private async ensureHost(): Promise<WaaPageHost> {
     if (this.isClosed) {
       throw new GatewayFailure(502, describeScriptFailure('notReady', '', 0, 0));
     }
-    this.lastEvaluationAt = Date.now();
+    if (this.host !== null) return this.host;
+    let host: WaaPageHost;
+    try {
+      host = await this.openPage({
+        url: this.url,
+        userAgent: this.userAgent,
+        onPageError: (error) => this.record('page', describeValue(error)),
+        onConsoleError: (text) => this.record('console', text),
+      });
+    } catch (error) {
+      this.record('host', describeValue(error));
+      throw new GatewayFailure(502, 'WAA 浏览器环境启动失败。');
+    }
+    if (this.isClosed) {
+      host.close();
+      throw new GatewayFailure(502, describeScriptFailure('notReady', '', 0, 0));
+    }
+    this.host = host;
+    await this.probe(host);
+    return host;
+  }
+
+  /** 记录解释器可能用到但当前页面缺失的能力，以及会被指纹脚本看到的 UA。 */
+  private async probe(host: WaaPageHost): Promise<void> {
+    try {
+      const result = await host.evaluate(probeExpression());
+      const missing = readProperty(result, 'missing');
+      if (Array.isArray(missing)) {
+        const names = missing.filter((item): item is string => typeof item === 'string');
+        if (names.length > 0) this.record('missing', `缺失能力：${names.join('、')}`);
+      }
+      const userAgent = readProperty(result, 'userAgent');
+      if (typeof userAgent === 'string') this.record('env', `navigator.userAgent=${userAgent}`);
+    } catch (error) {
+      this.record('host', describeValue(error));
+    }
+  }
+
+  private async evaluate(host: WaaPageHost, expression: string, timeoutMessage: string): Promise<unknown> {
     let pending: Promise<unknown>;
     try {
-      pending = Promise.resolve(this.dom.window.eval(expression));
+      pending = Promise.resolve(host.evaluate(expression));
     } catch (error) {
       throw this.toFailure(error);
     }

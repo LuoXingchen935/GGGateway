@@ -105,6 +105,8 @@ export interface WaaSignerOptions {
   captures?: RawTrafficStore | null;
   fetchImpl?: typeof fetch;
   onRegionPaused?: (message: string) => Promise<void> | void;
+  /** 同时保留的签名 VM 上限；每个 VM 占用一个浏览器页面，内存紧张时调小。 */
+  maxActiveVms?: number;
 }
 
 export class WaaSigner implements AccountSigner {
@@ -117,6 +119,7 @@ export class WaaSigner implements AccountSigner {
   private readonly userAgent: string;
   private readonly captures: RawTrafficStore | null;
   private readonly onRegionPaused: ((message: string) => Promise<void> | void) | null;
+  private readonly maxActiveVms: number;
   online = true;
 
   constructor(state: GatewayState, logs: RuntimeLogStore, options: WaaSignerOptions) {
@@ -127,6 +130,10 @@ export class WaaSigner implements AccountSigner {
     this.userAgent = options.userAgent && options.userAgent.trim().length > 0 ? options.userAgent : BrowserUserAgent.FALLBACK;
     this.captures = options.captures ?? null;
     this.onRegionPaused = options.onRegionPaused ?? null;
+    this.maxActiveVms =
+      options.maxActiveVms !== undefined && Number.isInteger(options.maxActiveVms) && options.maxActiveVms >= 1
+        ? options.maxActiveVms
+        : MAX_ACTIVE_VMS;
     this.network = new WaaNetworkClient(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {});
   }
 
@@ -224,7 +231,7 @@ export class WaaSigner implements AccountSigner {
       return existing;
     }
     if (existing) this.removePage(existing);
-    while (this.pages.size >= MAX_ACTIVE_VMS) {
+    while (this.pages.size >= this.maxActiveVms) {
       const idle = [...this.pages.values()].filter((page) => page.references === 0).sort((left, right) => left.lastUsed - right.lastUsed)[0];
       if (!idle) break;
       this.removePage(idle);
@@ -252,7 +259,7 @@ export class WaaSigner implements AccountSigner {
 
   private ensureVm(page: SignerPage, account: Account): WaaVm {
     if (!page.vm || page.vm.closed) {
-      page.vm = new WaaVm({ url: chatUrl(page.metadata.authUser ?? account.authUser) });
+      page.vm = new WaaVm({ url: chatUrl(page.metadata.authUser ?? account.authUser), userAgent: this.userAgent });
     }
     return page.vm;
   }

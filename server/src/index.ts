@@ -76,12 +76,15 @@ async function main(): Promise<void> {
     await state.update(true, (current) => (current.regionPause === null ? { ...current, regionPause: message } : current));
     await upstream?.cancelAllForRegion();
   };
+  const envMaxVms = Number.parseInt(process.env.WAA_MAX_VMS ?? '', 10);
+  const maxActiveVms = Number.isInteger(envMaxVms) && envMaxVms >= 1 ? envMaxVms : undefined;
   const signer = new WaaSigner(state, logs, {
     cacheDir: join(dataDir, 'waa-interpreters'),
     fallbackApiKey: loadFallbackSiteKey(dataDir),
     userAgent: process.env.GATEWAY_USER_AGENT,
     captures,
     onRegionPaused: pauseForRegion,
+    maxActiveVms,
   });
   upstream = new PlaygroundClient(state, signer, logs, captures, { onRegionPaused: pauseForRegion });
 
