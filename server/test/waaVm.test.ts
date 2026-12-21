@@ -103,3 +103,12 @@ test('shutdown 可重复调用且之后 closed 为 true', async () => {
   vm.shutdown();
   assert.equal(vm.closed, true);
 });
+
+test('诊断文本包含解释器看到的 UA', () => {
+  const vm = new WaaVm();
+  try {
+    assert.ok(vm.diagnosticsText().includes('navigator.userAgent='));
+  } finally {
+    vm.shutdown();
+  }
+});

@@ -257,6 +257,12 @@ export class WaaSigner implements AccountSigner {
     return page.vm;
   }
 
+  /** VM 初始化或快照失败时把解释器诊断写入运行日志，用于定位卡在哪一步。 */
+  private logVmDiagnostics(account: Account, vm: WaaVm | null): void {
+    const text = vm?.diagnosticsText() ?? '';
+    if (text.length > 0) this.logs.log('Session', `[${account.label}] WAA 诊断：${text}`, LogLevel.WARN);
+  }
+
   private async signWaa(page: SignerPage, account: Account, digest: string, promptSample: string, reload: boolean): Promise<string> {
     const expired = page.expiresAt <= Date.now();
     if (reload) await this.prepareWaaBridge(page, account, true);
@@ -446,13 +452,18 @@ export class WaaSigner implements AccountSigner {
     }
 
     const flags = WaaProtocol.decodeBootstrapFlags(challenge.bootstrapPayload);
-    await this.ensureVm(page, account).init({
-      scriptDigest: challenge.scriptDigest,
-      interpreterSource,
-      entryGlobal: challenge.entryGlobal,
-      bytecode: challenge.bytecode,
-      flags,
-    });
+    try {
+      await this.ensureVm(page, account).init({
+        scriptDigest: challenge.scriptDigest,
+        interpreterSource,
+        entryGlobal: challenge.entryGlobal,
+        bytecode: challenge.bytecode,
+        flags,
+      });
+    } catch (error) {
+      this.logVmDiagnostics(account, page.vm);
+      throw error;
+    }
     this.checkUsable(account);
 
     if (pendingTerms !== null) {
@@ -493,7 +504,13 @@ export class WaaSigner implements AccountSigner {
     this.checkUsable(account);
     const vm = page.vm;
     if (!vm || vm.closed) throw new GatewayFailure(502, 'WAA VM 尚未就绪。');
-    const proof = await vm.snapshot(digest, promptSample);
+    let proof: string;
+    try {
+      proof = await vm.snapshot(digest, promptSample);
+    } catch (error) {
+      this.logVmDiagnostics(account, vm);
+      throw error;
+    }
     this.checkUsable(account);
     if (allowUnbound) {
       if (proof.length === 0) throw new GatewayFailure(502, 'WAA 快照为空。');

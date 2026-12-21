@@ -1,6 +1,6 @@
 import { webcrypto } from 'node:crypto';
 
-import { JSDOM, type DOMWindow } from 'jsdom';
+import { JSDOM, VirtualConsole, type DOMWindow } from 'jsdom';
 
 import { GatewayFailure } from '../core/errors.js';
 import { chatUrl } from '../core/playground.js';
@@ -8,6 +8,78 @@ import { WaaShellBridge, type WaaBootstrapFlags } from './protocol.js';
 
 /** 外层求值超时：解释器内部已有 15 秒回调超时，这里只兜底。 */
 const EVALUATION_TIMEOUT_MS = 20_000;
+
+/** 诊断条目上限与单条文本上限，避免解释器异常刷爆内存或日志。 */
+const MAX_DIAGNOSTICS = 24;
+const DIAGNOSTIC_TEXT_LIMIT = 300;
+
+/** 解释器可能依赖、jsdom 未必提供的浏览器能力，仅用于诊断缺失项。 */
+const PROBED_CAPABILITIES = [
+  'isSecureContext',
+  'crypto.subtle',
+  'matchMedia',
+  'requestIdleCallback',
+  'MessageChannel',
+  'ResizeObserver',
+  'IntersectionObserver',
+  'PerformanceObserver',
+  'document.fonts',
+  'indexedDB',
+  'Worker',
+  'OffscreenCanvas',
+  'WebGLRenderingContext',
+  'AudioContext',
+  'CSS',
+  'PointerEvent',
+  'createImageBitmap',
+  'visualViewport',
+  'URL.createObjectURL',
+] as const;
+
+type WaaVmStage = 'shell' | 'init' | 'snapshot';
+type DiagnosticSource = 'jsdom' | 'window' | 'rejection' | 'missing' | 'env';
+
+interface WaaVmDiagnostic {
+  stage: WaaVmStage;
+  source: DiagnosticSource;
+  text: string;
+}
+
+/**
+ * jsdom 窗口不会派发 unhandledrejection，解释器内部未处理的异步异常只会冒到进程级。
+ * 这里按时间缓存最近若干条，由各 VM 在失败时按自身求值起点认领。
+ */
+const recentRejections: Array<{ at: number; text: string }> = [];
+let rejectionHookInstalled = false;
+
+function installRejectionHook(): void {
+  if (rejectionHookInstalled) return;
+  rejectionHookInstalled = true;
+  process.on('unhandledRejection', (reason: unknown) => {
+    recentRejections.push({ at: Date.now(), text: describeValue(reason) });
+    if (recentRejections.length > MAX_DIAGNOSTICS) recentRejections.shift();
+  });
+}
+
+/** 只保留异常名与消息摘要，不含解释器源码；跨 realm 异常不能依赖 instanceof。 */
+function describeValue(value: unknown): string {
+  let text: string;
+  try {
+    if (value === null || value === undefined) {
+      text = String(value);
+    } else if (typeof value === 'object') {
+      const name = readProperty(value, 'name');
+      const message = readProperty(value, 'message');
+      const label = typeof name === 'string' && name.length > 0 ? name : 'Error';
+      text = typeof message === 'string' ? `${label}: ${message}` : `${label}: ${String(value)}`;
+    } else {
+      text = String(value);
+    }
+  } catch {
+    text = '无法读取的异常值';
+  }
+  return text.length > DIAGNOSTIC_TEXT_LIMIT ? `${text.slice(0, DIAGNOSTIC_TEXT_LIMIT)}…` : text;
+}
 
 /** 允许跨 JS 桥回传的内置异常名（对应 ScriptDiagnostics.kt）。 */
 const SCRIPT_ERROR_NAMES = new Set<string>([
@@ -86,8 +158,9 @@ function readScriptFailure(error: unknown): ScriptFailureInfo {
 function describeScriptFailure(code: string, name: string, line: number, column: number): string {
   switch (code) {
     case 'initTimeout':
+      return '初始化回调超时（15 秒）';
     case 'signTimeout':
-      return '脚本回调超时（15 秒）';
+      return '快照回调超时（15 秒）';
     case 'entry':
       return '缺少 WAA 全局入口名';
     case 'source':
@@ -126,20 +199,46 @@ function injectBrowserGlobals(window: DOMWindow): void {
 /** 用 jsdom 承载 WAA 解释器，对应 Android 的空壳 WebView + evaluateJavascript。 */
 export class WaaVm {
   private readonly dom: JSDOM;
+  private readonly diagnostics: WaaVmDiagnostic[] = [];
   private isClosed = false;
   private scriptDigest: string | null = null;
+  private stage: WaaVmStage = 'shell';
+  private lastEvaluationAt = 0;
 
   constructor(options?: { url?: string }) {
+    const virtualConsole = new VirtualConsole();
+    virtualConsole.on('jsdomError', (error: unknown) => this.record('jsdom', describeValue(error)));
     this.dom = new JSDOM(WaaShellBridge.SHELL_HTML, {
       url: options?.url ?? chatUrl(0),
       runScripts: 'dangerously',
       pretendToBeVisual: true,
+      virtualConsole,
+    });
+    installRejectionHook();
+    const listeners = this.dom.window as unknown as {
+      addEventListener(type: string, handler: (event: unknown) => void): void;
+    };
+    listeners.addEventListener('error', (event: unknown) => {
+      this.record('window', describeValue(readProperty(event, 'error') ?? readProperty(event, 'message')));
+    });
+    listeners.addEventListener('unhandledrejection', (event: unknown) => {
+      this.record('window', describeValue(readProperty(event, 'reason')));
     });
     injectBrowserGlobals(this.dom.window);
+    this.probeCapabilities();
   }
 
   get closed(): boolean {
     return this.isClosed;
+  }
+
+  /** 供调用方写入运行日志的诊断文本：异常摘要、缺失能力与运行环境，不含解释器源码。 */
+  diagnosticsText(): string {
+    const lines = this.diagnostics.map((entry) => `[${entry.stage}/${entry.source}] ${entry.text}`);
+    for (const rejection of recentRejections) {
+      if (rejection.at >= this.lastEvaluationAt) lines.push(`[${this.stage}/rejection] ${rejection.text}`);
+    }
+    return lines.join(' | ');
   }
 
   async init(params: {
@@ -149,6 +248,7 @@ export class WaaVm {
     bytecode: string;
     flags: WaaBootstrapFlags;
   }): Promise<void> {
+    this.stage = 'init';
     const expression = WaaShellBridge.initVmExpression(
       params.scriptDigest,
       params.interpreterSource,
@@ -162,6 +262,7 @@ export class WaaVm {
   }
 
   async snapshot(digest: string, promptSample: string): Promise<string> {
+    this.stage = 'snapshot';
     const result = await this.evaluate(WaaShellBridge.snapshotExpression(digest, promptSample), 'WAA snapshot 计算超时（20 秒）');
     const proof = readProperty(result, 'proof');
     if (typeof proof !== 'string') {
@@ -185,10 +286,46 @@ export class WaaVm {
     }
   }
 
+  private record(source: DiagnosticSource, text: string): void {
+    this.diagnostics.push({ stage: this.stage, source, text });
+    if (this.diagnostics.length > MAX_DIAGNOSTICS) this.diagnostics.shift();
+  }
+
+  /** 记录解释器可能用到但当前窗口缺失的能力，以及会被指纹脚本看到的 UA。 */
+  private probeCapabilities(): void {
+    const missing: string[] = [];
+    for (const capability of PROBED_CAPABILITIES) {
+      let available = false;
+      try {
+        available = this.dom.window.eval(`typeof ${capability} !== "undefined"`) === true;
+      } catch {
+        available = false;
+      }
+      if (!available) missing.push(capability);
+    }
+    let canvas2d = false;
+    try {
+      canvas2d =
+        this.dom.window.eval('(function () { try { return !!document.createElement("canvas").getContext("2d"); } catch (_) { return false; } })()') ===
+        true;
+    } catch {
+      canvas2d = false;
+    }
+    if (!canvas2d) missing.push('canvas.getContext("2d")');
+    if (missing.length > 0) this.record('missing', `缺失能力：${missing.join('、')}`);
+    try {
+      const userAgent = this.dom.window.eval('navigator.userAgent');
+      if (typeof userAgent === 'string') this.record('env', `navigator.userAgent=${userAgent}`);
+    } catch {
+      // 读取 UA 失败不影响主流程。
+    }
+  }
+
   private async evaluate(expression: string, timeoutMessage: string): Promise<unknown> {
     if (this.isClosed) {
       throw new GatewayFailure(502, describeScriptFailure('notReady', '', 0, 0));
     }
+    this.lastEvaluationAt = Date.now();
     let pending: Promise<unknown>;
     try {
       pending = Promise.resolve(this.dom.window.eval(expression));
