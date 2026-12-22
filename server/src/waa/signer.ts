@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AccountCookieJar, BrowserUserAgent, SessionMaterial, type SignedRequest } from '../auth/cookies.js';
+import { AccountCookieJar, SessionMaterial, type SignedRequest } from '../auth/cookies.js';
 import { AuthRequiredFailure, GatewayFailure, RegionPaused, VerificationRequiredFailure } from '../core/errors.js';
 import { Playground, chatUrl } from '../core/playground.js';
 import type { Account, GatewayState } from '../core/state.js';
@@ -7,6 +7,7 @@ import { API_PROTOCOL_LABEL } from '../core/types.js';
 import type { RawTrafficStore } from '../store/captures.js';
 import type { RuntimeLogStore } from '../store/logs.js';
 import { LogLevel } from '../store/types.js';
+import { resolveBrowserUserAgent } from './browser.js';
 import { WaaNetworkClient, type WaaCookieBridge } from './network.js';
 import {
   WaaFailure,
@@ -116,7 +117,8 @@ export class WaaSigner implements AccountSigner {
   private readonly logs: RuntimeLogStore;
   private readonly state: GatewayState;
   private readonly fallbackApiKey: string;
-  private readonly userAgent: string;
+  private readonly configuredUserAgent: string | undefined;
+  private resolvedUserAgent: string | null = null;
   private readonly captures: RawTrafficStore | null;
   private readonly onRegionPaused: ((message: string) => Promise<void> | void) | null;
   private readonly maxActiveVms: number;
@@ -127,7 +129,7 @@ export class WaaSigner implements AccountSigner {
     this.logs = logs;
     this.cache = new WaaInterpreterCache(options.cacheDir);
     this.fallbackApiKey = options.fallbackApiKey;
-    this.userAgent = options.userAgent && options.userAgent.trim().length > 0 ? options.userAgent : BrowserUserAgent.FALLBACK;
+    this.configuredUserAgent = options.userAgent && options.userAgent.trim().length > 0 ? options.userAgent.trim() : undefined;
     this.captures = options.captures ?? null;
     this.onRegionPaused = options.onRegionPaused ?? null;
     this.maxActiveVms =
@@ -148,7 +150,7 @@ export class WaaSigner implements AccountSigner {
   async material(account: Account, allowOffline: boolean = false): Promise<SessionMaterial> {
     this.checkUsable(account, !allowOffline);
     const current = this.state.account(account.id) ?? account;
-    return this.buildMaterial(current, this.pages.get(account.id)?.metadata ?? null);
+    return this.buildMaterial(current, this.pages.get(account.id)?.metadata ?? null, await this.effectiveUserAgent());
   }
 
   async sign(account: Account, digest: string, reload: boolean, promptSample: string = ''): Promise<SignedRequest> {
@@ -173,7 +175,7 @@ export class WaaSigner implements AccountSigner {
         if (error instanceof SignerTimeout) this.removePage(page);
         throw error;
       }
-      return { proof, session: this.buildMaterial(this.state.account(account.id) ?? account, page.metadata) };
+      return { proof, session: this.buildMaterial(this.state.account(account.id) ?? account, page.metadata, await this.effectiveUserAgent()) };
     } finally {
       this.release(page);
     }
@@ -198,15 +200,23 @@ export class WaaSigner implements AccountSigner {
     for (const page of [...this.pages.values()]) this.removePage(page);
   }
 
-  private buildMaterial(account: Account, metadata: PageMetadata | null): SessionMaterial {
+  private buildMaterial(account: Account, metadata: PageMetadata | null, userAgent: string): SessionMaterial {
     return new SessionMaterial(
       AccountCookieJar.header(account.storedCookies, GENERATION_URL),
       AccountCookieJar.header(account.storedCookies, Playground.ORIGIN),
       metadata?.authUser ?? account.authUser,
-      this.userAgent,
+      userAgent,
       metadata && metadata.apiKey.trim().length > 0 ? metadata.apiKey : this.fallbackApiKey,
       metadata?.headers ?? new Map<string, string>(),
     );
+  }
+
+  /** 页面宿主与上游请求共用同一 UA，避免 proof 环境与请求头自相矛盾。 */
+  private async effectiveUserAgent(): Promise<string> {
+    if (this.resolvedUserAgent === null) {
+      this.resolvedUserAgent = await resolveBrowserUserAgent(this.configuredUserAgent);
+    }
+    return this.resolvedUserAgent;
   }
 
   private checkUsable(account: Account, requireOnline: boolean = true): void {
@@ -259,7 +269,7 @@ export class WaaSigner implements AccountSigner {
 
   private ensureVm(page: SignerPage, account: Account): WaaVm {
     if (!page.vm || page.vm.closed) {
-      page.vm = new WaaVm({ url: chatUrl(page.metadata.authUser ?? account.authUser), userAgent: this.userAgent });
+      page.vm = new WaaVm({ url: chatUrl(page.metadata.authUser ?? account.authUser), userAgent: this.configuredUserAgent });
     }
     return page.vm;
   }
@@ -289,7 +299,8 @@ export class WaaSigner implements AccountSigner {
   private async prepareWaaBridge(page: SignerPage, account: Account, reload: boolean): Promise<void> {
     this.checkUsable(account);
     const currentAccount = this.state.account(account.id) ?? account;
-    if (!this.buildMaterial(currentAccount, page.metadata).hasLogin) {
+    const userAgent = await this.effectiveUserAgent();
+    if (!this.buildMaterial(currentAccount, page.metadata, userAgent).hasLogin) {
       throw new AuthRequiredFailure('当前账号尚未登录 Google AI Studio，请先网页登录或导入 Cookie。');
     }
 
@@ -339,7 +350,7 @@ export class WaaSigner implements AccountSigner {
     if (needsMetadata) {
       if (reload || page.visitId.length === 0) page.visitId = WaaProtocol.makeVisitToken();
       try {
-        const pageMeta = await this.network.fetchPageMetadata(currentAuthUser, this.userAgent, cookieBridge);
+        const pageMeta = await this.network.fetchPageMetadata(currentAuthUser, userAgent, cookieBridge);
         this.checkUsable(account);
         currentAuthUser = pageMeta.authUser ?? currentAuthUser;
         page.metadata = {
@@ -368,7 +379,7 @@ export class WaaSigner implements AccountSigner {
       nextHeaders.set('x-aistudio-visit-id', page.visitId);
 
       try {
-        const logCtx = await this.network.fetchLoggingContext(currentAuthUser, effectiveApiKey, page.visitId, this.userAgent, cookieBridge);
+        const logCtx = await this.network.fetchLoggingContext(currentAuthUser, effectiveApiKey, page.visitId, userAgent, cookieBridge);
         this.checkUsable(account);
         if (logCtx.extensionHeader.length > 0) nextHeaders.set('x-goog-ext-519733851-bin', logCtx.extensionHeader);
         pendingTerms = logCtx.pendingTerms;
@@ -393,7 +404,7 @@ export class WaaSigner implements AccountSigner {
     const fetchChallengeAndInterpreter = async (refresh: [string, string] | null): Promise<[WaaSessionChallenge, string]> => {
       let challenge: WaaSessionChallenge;
       try {
-        challenge = await this.network.createChallenge(currentAuthUser, refresh, this.userAgent, cookieBridge, async (exchange) => {
+        challenge = await this.network.createChallenge(currentAuthUser, refresh, userAgent, cookieBridge, async (exchange) => {
           if (!this.state.snapshot.config.saveCaptures || !this.captures) return;
           await this.captures.save({
             summary: {
@@ -432,7 +443,7 @@ export class WaaSigner implements AccountSigner {
 
       let interpreterSource: string;
       try {
-        interpreterSource = await this.network.loadInterpreter(challenge, this.userAgent, cookieBridge, this.cache);
+        interpreterSource = await this.network.loadInterpreter(challenge, userAgent, cookieBridge, this.cache);
       } catch (error) {
         if (error instanceof WaaFailure) throw await this.mapWaaFailure(account, error);
         throw error;
@@ -482,7 +493,7 @@ export class WaaSigner implements AccountSigner {
           pendingTermsApiKey,
           page.visitId,
           acceptBody,
-          this.userAgent,
+          userAgent,
           cookieBridge,
           pendingHeadersToCommit?.get('x-goog-ext-519733851-bin') ?? null,
         );

@@ -40,6 +40,10 @@ const BASE_LAUNCH_ARGS = [
   '--password-store=basic',
   // 无 GPU 时仍保留软件 WebGL，避免解释器能力探测落空。
   '--enable-unsafe-swiftshader',
+  '--use-angle=swiftshader',
+  '--ignore-gpu-blocklist',
+  // 抹掉自动化标志：navigator.webdriver 会让 WAA 判定为非真实浏览器。
+  '--disable-blink-features=AutomationControlled',
 ];
 
 function needsNoSandbox(): boolean {
@@ -49,6 +53,7 @@ function needsNoSandbox(): boolean {
 let browser: Browser | null = null;
 let launching: Promise<Browser> | null = null;
 let openPages = 0;
+let cachedUserAgent: string | null = null;
 
 /** 全局只保留一个浏览器实例，各账号共用进程池，每个 VM 只占一个页面。 */
 async function ensureBrowser(): Promise<Browser> {
@@ -56,7 +61,8 @@ async function ensureBrowser(): Promise<Browser> {
   if (launching === null) {
     const args = needsNoSandbox() ? [...BASE_LAUNCH_ARGS, '--no-sandbox'] : BASE_LAUNCH_ARGS;
     launching = chromium
-      .launch({ headless: true, args })
+      // 完整 Chromium 的新无头模式：带 window.chrome、插件与 PDF 视图，headless shell 缺少这些能力。
+      .launch({ channel: 'chromium', headless: true, args })
       .then((launched) => {
         launched.on('disconnected', () => {
           if (browser === launched) browser = null;
@@ -69,6 +75,68 @@ async function ensureBrowser(): Promise<Browser> {
       });
   }
   return launching;
+}
+
+/**
+ * 页面与上游请求共用的 UA：显式配置优先，否则按实际浏览器版本生成桌面 Chrome UA。
+ * 默认 UA 声称 Android 手机而宿主是 Linux 桌面，UA-CH、platform、触摸点数全都对不上，会被 WAA 判为伪造环境。
+ */
+export async function resolveBrowserUserAgent(configured?: string): Promise<string> {
+  const explicit = configured?.trim();
+  if (explicit !== undefined && explicit.length > 0) return explicit;
+  if (cachedUserAgent !== null) return cachedUserAgent;
+  const instance = await ensureBrowser();
+  const major = instance.version().split('.')[0] ?? '';
+  cachedUserAgent =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    `Chrome/${major}.0.0.0 Safari/537.36`;
+  return cachedUserAgent;
+}
+
+/** 由 UA 推导 Client Hints，避免 navigator.userAgentData 仍报 HeadlessChrome 品牌。 */
+function clientHintMetadata(userAgent: string): {
+  brands: Array<{ brand: string; version: string }>;
+  fullVersionList: Array<{ brand: string; version: string }>;
+  fullVersion: string;
+  platform: string;
+  platformVersion: string;
+  architecture: string;
+  bitness: string;
+  model: string;
+  mobile: boolean;
+  uaFullVersion: string;
+} {
+  const match = /Chrome\/(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(userAgent);
+  const major = match?.[1] ?? '0';
+  const fullVersion = match ? `${match[1]}.${match[2]}.${match[3]}.${match[4]}` : '0.0.0.0';
+  const isAndroid = /Android/.test(userAgent);
+  return {
+    brands: [
+      { brand: 'Chromium', version: major },
+      { brand: 'Google Chrome', version: major },
+      { brand: 'Not?A_Brand', version: '24' },
+    ],
+    fullVersionList: [
+      { brand: 'Chromium', version: fullVersion },
+      { brand: 'Google Chrome', version: fullVersion },
+      { brand: 'Not?A_Brand', version: '24.0.0.0' },
+    ],
+    fullVersion,
+    platform: isAndroid ? 'Android' : /Windows/.test(userAgent) ? 'Windows' : /Mac OS X/.test(userAgent) ? 'macOS' : 'Linux',
+    platformVersion: isAndroid ? '10' : '10.0.0',
+    architecture: isAndroid ? '' : 'x86',
+    bitness: isAndroid ? '' : '64',
+    model: '',
+    mobile: /Mobile/.test(userAgent),
+    uaFullVersion: fullVersion,
+  };
+}
+
+function navigatorPlatform(userAgent: string): string {
+  if (/Android/.test(userAgent)) return 'Linux armv8l';
+  if (/Windows/.test(userAgent)) return 'Win32';
+  if (/Mac OS X/.test(userAgent)) return 'MacIntel';
+  return 'Linux x86_64';
 }
 
 /** 没有页面时关闭浏览器释放内存，下次签名再按需拉起。 */
@@ -108,14 +176,25 @@ export async function openWaaPage(options: WaaPageOptions): Promise<WaaPageHost>
   };
   try {
     const instance = await ensureBrowser();
+    const pageUserAgent = await resolveBrowserUserAgent(options.userAgent);
     context = await instance.newContext({
-      ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+      userAgent: pageUserAgent,
       locale: 'en-US',
       viewport: { width: 800, height: 600 },
       deviceScaleFactor: 1,
       serviceWorkers: 'block',
     });
     const page = await context.newPage();
+    await context.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false, configurable: true });
+    });
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Emulation.setUserAgentOverride', {
+      userAgent: pageUserAgent,
+      acceptLanguage: 'en-US',
+      platform: navigatorPlatform(pageUserAgent),
+      userAgentMetadata: clientHintMetadata(pageUserAgent),
+    });
     page.on('pageerror', (error) => options.onPageError(error));
     page.on('console', (message) => {
       if (message.type() === 'error') options.onConsoleError(message.text());
