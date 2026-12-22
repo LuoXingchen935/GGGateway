@@ -1,0 +1,45 @@
+# GitLab CI：构建并推送 GGGateway 云端版镜像
+#
+# 触发方式：仅手动。项目页 → Build → Pipelines → Run pipeline（对应原 GitHub workflow_dispatch）
+# 运行分支：必须在包含 server/ 的分支上运行（当前是 feat/docker-cloud-deploy，main 没有 server/）
+#
+# 依赖的 CI/CD 变量（Settings → CI/CD → Variables）：
+#   REGISTRY_USERNAME  可见（Visible）
+#   REGISTRY_PASSWORD  掩码（Masked）
+#
+# runner 要求：docker executor，且 privileged = true（dind 需要）
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - when: never
+
+variables:
+  REGISTRY: registry.sccd.szl724.com
+  NAMESPACE: ggchan
+  IMAGE_NAME: gggateway
+  # dind 关闭 TLS，改走明文 2375，省去 runner 挂载 /certs/client
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_HOST: tcp://docker:2375
+  # 必须用 BuildKit，否则不会识别 server/Dockerfile.dockerignore，上下文会带上整个仓库
+  DOCKER_BUILDKIT: "1"
+
+stages:
+  - build
+
+publish:
+  stage: build
+  image: docker:27-cli
+  services:
+    - name: docker:27-dind
+      alias: docker
+  script:
+    - test -f server/Dockerfile || { echo "当前分支 ($CI_COMMIT_REF_NAME) 没有 server/ 目录，请改在 feat/docker-cloud-deploy 上运行管道"; exit 1; }
+    - echo "$REGISTRY_PASSWORD" | docker login -u "$REGISTRY_USERNAME" --password-stdin "$REGISTRY"
+    - apk add --no-cache tzdata
+    - TAG="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)"
+    - IMAGE="$REGISTRY/$NAMESPACE/$IMAGE_NAME"
+    - docker build -f server/Dockerfile -t "$IMAGE:$TAG" -t "$IMAGE:latest" .
+    - docker push "$IMAGE:$TAG"
+    - docker push "$IMAGE:latest"
+    - echo "已推送 $IMAGE:$TAG 与 $IMAGE:latest"
