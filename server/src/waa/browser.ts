@@ -84,7 +84,9 @@ async function releaseBrowserIfIdle(): Promise<void> {
 }
 
 /**
- * 打开承载解释器的空壳页面：主文档由本地 SHELL_HTML 应答，其余请求全部拦截，解释器不得联网。
+ * 打开承载解释器的空壳页面：主文档由本地兼容壳 HTML 应答，其余请求按兼容壳三态决策处理。
+ * 同源 bscframe 子帧回合成 HTML（否则子帧加载失败会变成不透明源，解释器访问其文档即抛 SecurityError），
+ * 其余请求回 204 空响应，解释器不得联网。
  * 页面源为 https 站点，因此 isSecureContext、crypto.subtle 等能力与 Android WebView 一致。
  */
 export async function openWaaPage(options: WaaPageOptions): Promise<WaaPageHost> {
@@ -118,13 +120,48 @@ export async function openWaaPage(options: WaaPageOptions): Promise<WaaPageHost>
     page.on('console', (message) => {
       if (message.type() === 'error') options.onConsoleError(message.text());
     });
+    const shellUrl = new URL(options.url);
     await context.route('**/*', (route) => {
       const request = route.request();
-      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
-        void route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: WaaShellBridge.SHELL_HTML });
+      const url = new URL(request.url());
+      const isMainFrame = request.isNavigationRequest() && request.frame() === page.mainFrame();
+      if (isMainFrame && url.href === shellUrl.href) {
+        void route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: WaaShellBridge.COMPATIBILITY_SHELL_HTML,
+        });
         return;
       }
-      void route.abort();
+      const decision = WaaShellBridge.classifyCompatibilityShellRequest({
+        scheme: url.protocol.replace(/:$/, ''),
+        host: url.hostname || null,
+        port: url.port === '' ? -1 : Number(url.port),
+        userInfo: url.username !== '' || url.password !== '' ? `${url.username}:${url.password}` : null,
+        path: url.pathname,
+        method: request.method(),
+        isForMainFrame: isMainFrame,
+        acceptHeader: request.headers()['accept'] ?? null,
+      });
+      if (decision === 'PASS_LOCAL') {
+        void route.continue().catch(() => undefined);
+        return;
+      }
+      if (decision === 'SYNTHETIC_SANDBOX_HTML') {
+        void route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          headers: WaaShellBridge.SANDBOX_FRAME_HEADERS,
+          body: WaaShellBridge.SANDBOX_FRAME_HTML,
+        });
+        return;
+      }
+      void route.fulfill({
+        status: 204,
+        contentType: 'text/plain; charset=utf-8',
+        headers: { 'Cache-Control': 'no-store' },
+        body: '',
+      });
     });
     await page.routeWebSocket('**/*', (socket) => socket.close());
     await page.goto(options.url, { waitUntil: 'load' });

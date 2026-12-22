@@ -458,13 +458,67 @@ function normalizeScriptUrl(rawPath: string): string {
   return `https:${rawPath}`;
 }
 
+/** 兼容壳对子请求的三态决策：本地协议放行、同源沙箱帧合成 HTML、其余回空响应。 */
+export type CompatibilityShellDecision = 'PASS_LOCAL' | 'SYNTHETIC_SANDBOX_HTML' | 'BLOCK_EMPTY';
+
+const COMPATIBILITY_SHELL_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; " +
+  "img-src data: blob:; media-src data: blob:; font-src data:; frame-src https://aistudio.google.com; " +
+  "connect-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'";
+
+const SANDBOX_FRAME_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; " +
+  "img-src data: blob:; media-src data: blob:; font-src data:; frame-src 'none'; " +
+  "connect-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'";
+
 export const WaaShellBridge = {
-  SHELL_HTML:
+  COMPATIBILITY_SHELL_CSP,
+
+  COMPATIBILITY_SHELL_HTML:
     '<!doctype html>\n' +
     '<html lang="en">\n' +
-    '<head><meta charset="utf-8"><title>Google AI Studio</title></head>\n' +
+    '<head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' +
+    COMPATIBILITY_SHELL_CSP +
+    '"><title>Google AI Studio</title></head>\n' +
     '<body><ms-prompt-box><textarea id="gg-prompt-input"></textarea></ms-prompt-box></body>\n' +
     '</html>',
+
+  SANDBOX_FRAME_CSP,
+
+  SANDBOX_FRAME_HEADERS: {
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': SANDBOX_FRAME_CSP,
+  } as Record<string, string>,
+
+  SANDBOX_FRAME_HTML: '<!DOCTYPE html>',
+
+  classifyCompatibilityShellRequest(request: {
+    scheme: string | null;
+    host: string | null;
+    port: number;
+    userInfo: string | null;
+    path: string | null;
+    method: string | null;
+    isForMainFrame: boolean;
+    acceptHeader: string | null;
+  }): CompatibilityShellDecision {
+    const normalizedScheme = request.scheme?.toLowerCase() ?? null;
+    if (normalizedScheme === 'data' || normalizedScheme === 'about' || normalizedScheme === 'blob') {
+      return 'PASS_LOCAL';
+    }
+    const sameStudioOrigin =
+      normalizedScheme === 'https' &&
+      (request.host ?? '').toLowerCase() === 'aistudio.google.com' &&
+      (request.port === -1 || request.port === 443) &&
+      request.userInfo === null;
+    const isSandboxFrame =
+      !request.isForMainFrame &&
+      (request.method ?? '').toUpperCase() === 'GET' &&
+      sameStudioOrigin &&
+      ((request.path ?? '').toLowerCase().includes('bscframe') ||
+        (request.acceptHeader ?? '').toLowerCase().includes('text/html'));
+    return isSandboxFrame ? 'SYNTHETIC_SANDBOX_HTML' : 'BLOCK_EMPTY';
+  },
 
   initVmExpression(
     scriptDigest: string,

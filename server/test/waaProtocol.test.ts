@@ -2,9 +2,9 @@
 //
 // 相对 Kotlin 源测试的差异（TS 侧不存在对应符号的用例/断言已跳过）：
 // 1. signerModeDefaultsAndFallsBackToWaaBridge：TS 侧没有 SignerMode 与 GatewayConfig 的 JSON 反序列化，整条用例跳过。
-// 2. compatibilityShellServesSameOriginBotGuardSandboxFrameLocallyAndBlocksNetwork：TS 侧没有
+// 2. compatibilityShellServesSameOriginBotGuardSandboxFrameLocallyAndBlocksNetwork：TS 侧已移植
 //    classifyCompatibilityShellRequest / CompatibilityShellDecision / COMPATIBILITY_SHELL_HTML / SANDBOX_FRAME_HEADERS，
-//    沙箱帧分类与 CSP 断言全部跳过；同一用例里的 classifyInvalidProof 断言在 TS 侧存在，单独保留为一个用例。
+//    沙箱帧分类与 CSP 断言按原用例保留；同一用例里的 classifyInvalidProof 断言拆为独立用例。
 // 3. fetchPageMetadataIsolatesRedirectCookiePathsAndPersistsBeforeFailure 与
 //    rpcErrorsClassifyRegionVerificationAuthAndStillPersistCookies：TS 的 WaaNetworkClient 不接受
 //    pageOrigin / loggingContextUrl / acceptTermsUrl / createUrl 参数，改为注入 fetchImpl 把请求改写到本地测试服务器，
@@ -379,6 +379,104 @@ test('WAA 壳快照表达式在提示样本为空时回退', () => {
 
   const material = new SessionMaterial('SAPISID=fixture', 'SAPISID=fixture', 0, BrowserUserAgent.FALLBACK, 'AIzaTestKey');
   assert.equal(material.headers().get('sec-fetch-site'), 'same-site');
+});
+
+test('兼容壳对同源 bscframe 子帧合成 HTML 并阻断联网', () => {
+  assert.equal(
+    WaaShellBridge.classifyCompatibilityShellRequest({
+      scheme: 'https',
+      host: 'aistudio.google.com',
+      port: -1,
+      userInfo: null,
+      path: '/app/_/bscframe',
+      method: 'GET',
+      isForMainFrame: false,
+      acceptHeader: 'text/html,application/xhtml+xml',
+    }),
+    'SYNTHETIC_SANDBOX_HTML',
+  );
+  assert.equal(
+    WaaShellBridge.classifyCompatibilityShellRequest({
+      scheme: 'https',
+      host: 'aistudio.google.com',
+      port: 443,
+      userInfo: null,
+      path: '/app/_/bscframe',
+      method: 'GET',
+      isForMainFrame: false,
+      acceptHeader: '*/*',
+    }),
+    'SYNTHETIC_SANDBOX_HTML',
+  );
+  assert.equal(
+    WaaShellBridge.classifyCompatibilityShellRequest({
+      scheme: 'about',
+      host: null,
+      port: -1,
+      userInfo: null,
+      path: 'blank',
+      method: 'GET',
+      isForMainFrame: true,
+      acceptHeader: null,
+    }),
+    'PASS_LOCAL',
+  );
+  assert.equal(
+    WaaShellBridge.classifyCompatibilityShellRequest({
+      scheme: 'https',
+      host: 'aistudio.google.com',
+      port: -1,
+      userInfo: null,
+      path: '/favicon.ico',
+      method: 'GET',
+      isForMainFrame: false,
+      acceptHeader: 'image/webp,*/*',
+    }),
+    'BLOCK_EMPTY',
+  );
+  assert.equal(
+    WaaShellBridge.classifyCompatibilityShellRequest({
+      scheme: 'https',
+      host: 'www.google.com',
+      port: -1,
+      userInfo: null,
+      path: '/app/_/bscframe',
+      method: 'GET',
+      isForMainFrame: false,
+      acceptHeader: 'text/html',
+    }),
+    'BLOCK_EMPTY',
+  );
+  assert.equal(
+    WaaShellBridge.classifyCompatibilityShellRequest({
+      scheme: 'https',
+      host: 'aistudio.google.com',
+      port: -1,
+      userInfo: null,
+      path: '/prompts/new_chat',
+      method: 'GET',
+      isForMainFrame: true,
+      acceptHeader: 'text/html',
+    }),
+    'BLOCK_EMPTY',
+  );
+  assert.equal(
+    WaaShellBridge.classifyCompatibilityShellRequest({
+      scheme: 'https',
+      host: 'aistudio.google.com',
+      port: -1,
+      userInfo: null,
+      path: '/app/_/bscframe',
+      method: 'POST',
+      isForMainFrame: false,
+      acceptHeader: 'text/html',
+    }),
+    'BLOCK_EMPTY',
+  );
+  assert.ok(WaaShellBridge.COMPATIBILITY_SHELL_HTML.includes("connect-src 'none'"));
+  assert.ok(WaaShellBridge.COMPATIBILITY_SHELL_HTML.includes("worker-src 'none'"));
+  assert.ok((WaaShellBridge.SANDBOX_FRAME_HEADERS['Content-Security-Policy'] ?? '').includes("connect-src 'none'"));
+  assert.ok((WaaShellBridge.SANDBOX_FRAME_HEADERS['Content-Security-Policy'] ?? '').includes("worker-src 'none'"));
 });
 
 test('无效 proof 的分类不会泄露负载内容', () => {
