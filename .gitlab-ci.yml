@@ -7,7 +7,8 @@
 #   REGISTRY_USERNAME  可见（Visible）
 #   REGISTRY_PASSWORD  掩码（Masked）
 #
-# runner 要求：docker executor，且 privileged = true（dind 需要）
+# runner 要求：docker executor，且 config.toml 中挂载宿主 socket：
+#   volumes = ["/var/run/docker.sock:/var/run/docker.sock", "/cache"]
 
 workflow:
   rules:
@@ -18,9 +19,8 @@ variables:
   REGISTRY: registry.sccd.szl724.com
   NAMESPACE: ggchan
   IMAGE_NAME: gggateway
-  # dind 关闭 TLS，改走明文 2375，省去 runner 挂载 /certs/client
-  DOCKER_TLS_CERTDIR: ""
-  DOCKER_HOST: tcp://docker:2375
+  # 走 runner 宿主的 Docker daemon（socket 由 runner 挂载进来）
+  DOCKER_HOST: unix:///var/run/docker.sock
   # 必须用 BuildKit，否则不会识别 server/Dockerfile.dockerignore，上下文会带上整个仓库
   DOCKER_BUILDKIT: "1"
 
@@ -30,9 +30,6 @@ stages:
 publish:
   stage: build
   image: docker:27-cli
-  services:
-    - name: docker:27-dind
-      alias: docker
   script:
     - test -f server/Dockerfile || { echo "当前分支 ($CI_COMMIT_REF_NAME) 没有 server/ 目录，请改在 feat/docker-cloud-deploy 上运行管道"; exit 1; }
     - echo "$REGISTRY_PASSWORD" | docker login -u "$REGISTRY_USERNAME" --password-stdin "$REGISTRY"
